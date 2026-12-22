@@ -1,0 +1,25 @@
+{
+  "name": "voltio-app",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Voltio — tickets, materiales e historial para técnicos de campo (PWA offline)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.2.8",
+    "@preact/signals": "^2.5.0",
+    "idb": "^8.0.3",
+    "preact": "^10.28.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.2",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.2",
+    "vite-plugin-pwa": "^1.1.0"
+  }
+}
