@@ -6,18 +6,20 @@ Todo funciona **sin conexión** y los datos se guardan **solo en el dispositivo*
 
 ## Funcionalidad
 
-- **Inicio (nuevo ticket)**: formulario con pegado de texto crudo y botón **Extraer datos** (reconoce reportes de WhatsApp, formato antiguo con emojis/marcas Unicode y texto tipo tabla). Autoguardado del borrador (localStorage) para no perder lo escrito si se cierra la app.
-- **Materiales usados**: selector en hoja inferior con búsqueda sin tildes, incremento/decremento por unidad y cantidad editable. Se pueden añadir códigos desconocidos que ya vinieran en el texto.
-- **Generar reporte**: guarda el ticket en IndexedDB y copia al portapapeles un texto plano listo para WhatsApp, **sin emojis**, con secciones solo si tienen contenido y separador final `----------------`. Si el navegador bloquea la copia, el reporte se puede copiar después desde el detalle o el historial.
-- **Materiales (pestaña)**: agregado automático por **Día / Semana / Mes** (semana inicia lunes), navegación de períodos, estadísticas, detalle desplegable con enlaces a los tickets que aportaron cada material y exportación a CSV.
-- **Historial (pestaña)**: agrupado por fecha, filtros **Todo / Día / Semana / Mes**, búsqueda por texto (ticket, cliente, contrato, falla, materiales) y vista de detalle con reporte completo, edición y eliminación.
+- **Inicio (nuevo ticket)**: formulario con pegado de texto crudo (WhatsApp, logs o el reporte que genera Voltio) y botón **Extraer datos**. Antes de aplicar nada se abre una hoja de revisión donde eliges qué campos aplicar. El borrador se autoguarda (localStorage) y sobrevive cierres o recargas.
+- **Materiales usados**: hoja inferior con búsqueda sin tildes, los materiales más usados primero, incremento con un toque, steppers grandes, cantidad editable y alta manual de códigos fuera del catálogo (solo para ese ticket).
+- **Guardar y compartir**: el ticket se guarda primero en IndexedDB y luego se abre una pantalla de éxito con la vista previa del reporte, **Compartir** (Web Share API con caída a portapapeles), **Copiar** y **Nuevo ticket**. Si IndexedDB falla, no se muestra como guardado. El reporte es texto plano listo para WhatsApp, sin emojis, con secciones solo si tienen contenido y separador final `----------------`.
+- **Materiales (pestaña)**: agregado automático por **Día / Semana / Mes** (la semana empieza el lunes), navegación de períodos, totales separados por **Unidades** y **Metros**, detalle desplegable con acceso directo a cada ticket de origen y exportación a CSV segura frente a fórmulas.
+- **Historial (pestaña)**: agrupado por fecha, filtros **Día / Semana / Mes / Todo**, búsqueda por ticket, cliente, contrato, falla, observación, técnico y materiales. El detalle permite compartir, copiar, editar y eliminar con opción de **Deshacer** durante unos segundos.
 - **Edición**: carga el ticket en el formulario, conserva `createdAt` y actualiza `updatedAt` y los agregados de materiales.
-- **Ajustes**: nombre del técnico, tipos de falla, catálogo de materiales, respaldo/restauración en JSON y migración opcional desde la versión anterior.
-- **PWA**: manifest, iconos, service worker con precache y actualización automática (registro manual vía `virtual:pwa-register`, comprobación de updates cada hora).
+- **Ajustes**: nombre del técnico, tipos de falla, catálogo de materiales, diagnóstico de respaldo (último respaldo y cambios pendientes), exportación/importación JSON y migración opcional desde la versión anterior. La importación descarga antes una copia automática de los datos actuales y reemplaza todo en una única transacción IndexedDB.
+- **Accesibilidad y campo**: foco atrapado y restaurado en diálogos, fondo inerte, cierre con Escape y botón atrás, controles con semántica y objetivos táctiles de 44–48 px, contraste verificado, respeto a `prefers-reduced-motion`.
+- **PWA**: manifest con iconos, atajos (Nuevo, Historial, Materiales) y `share_target`; service worker con precache y **actualización avisada**: cuando hay una versión nueva aparece un aviso y el técnico decide cuándo aplicarla. Se comprueba al recuperar conexión y cada hora. El registro del service worker se hace en tiempo ocioso y las pantallas secundarias se cargan bajo demanda (todos los chunks quedan precacheados para uso sin conexión).
+- **Diseño**: sistema sobrio y minimalista; IBM Plex Sans para la interfaz e IBM Plex Mono para códigos y datos (ambas autoalojadas), papel cálido con tinta casi negra y un único acento verde profundo. Iconos de Phosphor. Sin sombras decorativas ni degradados: superficies planas, líneas finas y jerarquía por peso y tamaño.
 
 ## Stack
 
-Vite + Preact + TypeScript + `@preact/signals` + `idb` (IndexedDB) + `vite-plugin-pwa` + Inter variable (autoalojada). CSS propio con tokens de marca Voltio.
+Vite + Preact + TypeScript + `@preact/signals` + `idb` (IndexedDB) + `vite-plugin-pwa`. CSS propio con tokens y fuentes autoalojadas. Pruebas unitarias con Vitest.
 
 ## Desarrollo
 
@@ -25,39 +27,47 @@ Requiere Node 20+ (si `node` no está en el `PATH`, en este equipo está en `~/.
 
 ```bash
 export PATH="$HOME/.local/node/bin:$PATH"
-npm install
-npm run dev        # servidor de desarrollo
-npm run build      # typecheck + build a dist/
-npm run preview    # sirve dist/ en http://127.0.0.1:4173
-npm run typecheck  # solo TypeScript
+npm ci
+npm run dev          # servidor de desarrollo
+npm run typecheck    # solo TypeScript
+npm test             # pruebas unitarias (Vitest)
+npm run test:watch   # pruebas en modo observación
+npm run build        # typecheck + build a dist/
+npm run preview      # sirve dist/ en http://127.0.0.1:4173
 ```
 
-## Instalación y despliegue
+## Despliegue
 
 - Publica el contenido de `dist/` en cualquier hosting estático con **HTTPS** (o usa `npm run preview` en local).
-- En Android/Chrome: menú → **Instalar aplicación** (también aparece un botón de instalación en Ajustes cuando el navegador lo permite).
-- Las actualizaciones se toman solas: al detectar un nuevo service worker la app se recarga y reemplaza el precache. En la primera visita hace falta conexión; luego abre y funciona sin red.
+- La app usa rutas relativas y funciona en la raíz del dominio o en un subdirectorio. Para un subdirectorio define `VITE_BASE` en el build, por ejemplo `VITE_BASE=/voltio/ npm run build`; el manifest, el precache y el fallback de navegación se ajustan a esa base.
+- `public/_headers` incluye una CSP estricta (sin scripts inline, sin conexiones a terceros) y cabeceras de seguridad para Netlify / Cloudflare Pages. Si usas otro hosting, replica esas cabeceras. Si publicas bajo un subdirectorio, ajusta las rutas `/sw.js` y `/assets/*` de ese archivo.
+- En Android/Chrome: menú → **Instalar aplicación** (también aparece un botón en Ajustes o en la bienvenida cuando el navegador lo permite). En iPhone/iPad: **Compartir → Añadir a pantalla de inicio**; la app muestra esa guía.
+- La primera visita necesita conexión; después abre y funciona sin red. Al publicar una versión nueva, la app avisa y aplica la actualización cuando el usuario lo decide (guardando antes borrador y ajustes).
 
 ## Datos y respaldo
 
-- **IndexedDB `voltio-db`**: almacenes `tickets` y `settings`.
-- **Borrador**: `localStorage['voltio.draft.v1']` (se limpia al generar o cancelar).
-- **Respaldo**: Ajustes → *Exportar respaldo* genera `voltio-respaldo-AAAA-MM-DD.json`; *Importar respaldo* reemplaza los datos previos tras confirmar.
+- **IndexedDB `voltio-db` (versión 2)**: almacenes `tickets` (con índice `by-createdAt`), `settings` y `meta` (fecha y huella del último respaldo).
+- **Borrador**: `localStorage['voltio.draft.v1']` (se guarda con debounce y al ocultar/cerrar la página; se limpia al guardar o cancelar).
+- **Respaldo**: Ajustes → *Exportar respaldo* genera `voltio-respaldo-AAAA-MM-DD.json` con validación de tamaño, versión, campos y duplicados al importar. *Importar respaldo* pide confirmación, descarga `voltio-antes-de-importar-…json` con los datos actuales y luego reemplaza tickets, ajustes y metadatos de forma atómica.
 - **Migración opcional**: si existen datos de la app anterior en `localStorage` (`fieldtech.history`, `fieldtech.usage-v1`), Ajustes muestra *Migrar datos anteriores* y evita duplicar tickets ya migrados.
 
-## Personalización pendiente
+## Personalización
 
 - **Tipos de falla** y **catálogo de materiales**: los valores por defecto (12 tipos de falla de ejemplo y el catálogo de 24 materiales de la versión anterior) están en `src/lib/defaults.ts`. También se pueden editar desde **Ajustes** sin tocar código.
-- Los iconos de la app están en `public/icons/` (192, 512, maskable y apple-touch-icon).
+- Los iconos de la app están en `public/icons/` (192, 512, maskable y apple-touch-icon). El manifest se define en `vite.config.ts`.
+- Los colores y tipografías se controlan con los tokens de `src/styles/global.css`.
 
 ## Estructura
 
 ```
 src/
-  lib/        lógica pura: parse, report, dates, aggregate, backup, legacy, db, defaults
-  state/      store global (signals), borrador, acciones de tickets/ajustes
+  lib/        lógica pura y pruebas: parse, report, dates, aggregate, backup,
+              legacy, db, defaults, download, share, dialog, install, lazy
+  state/      store global (signals), borrador, historial de navegación, PWA
   screens/    TicketForm, MaterialsScreen, HistoryScreen
-  components/ Header, Logo, BottomNav, Toasts, Welcome, MaterialModal, TicketDetail, SettingsScreen, Icons
-  styles/     global.css (tokens de marca Voltio)
-public/       manifest base, iconos y favicons
+  components/ Header, BottomNav, Logo, Toasts, Welcome, UpdateBanner,
+              MaterialModal, ParseReview, TicketDetail, SettingsScreen, Icons
+  styles/     global.css (sistema visual “instrumento de campo”)
+public/       _headers, iconos y favicons
+.github/      workflow de CI (typecheck, tests, build y presupuesto de bundle)
 ```

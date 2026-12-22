@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
-<title id="title">Favicon Voltio</title><desc id="desc">Identidad visual de Voltio, plataforma de operación para proveedores de internet.</desc>
-<rect width="64" height="64" rx="12" fill="#182B35"/>
-<g transform="translate(8 18) scale(.56)"><g id="voltio-mark">
-  <path d="M5 10 H25 L49 43 L34 62 Z" fill="#FFFFFF"/>
-  <path d="M34 62 H51 L83 14 H63 Z" fill="#FFFFFF"/>
-  <circle cx="78" cy="7" r="7" fill="#0B9763"/>
-</g></g>
+<title id="title">Voltio</title><desc id="desc">Marca de Voltio.</desc>
+<rect width="64" height="64" rx="12" fill="#1b1f1d"/>
+<g transform="translate(8 18) scale(.56)" fill="#ffffff">
+  <path d="M5 10 H25 L49 43 L34 62 Z"/>
+  <path d="M34 62 H51 L83 14 H63 Z" opacity=".55"/>
+  <circle cx="78" cy="7" r="7"/>
+</g>
 </svg>

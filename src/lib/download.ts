@@ -4,7 +4,7 @@ export function downloadBlob(filename: string, blob: Blob): void {
   a.href = url;
   a.download = filename;
   a.rel = 'noopener';
-  a.style.display = 'none';
+  a.hidden = true;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -20,8 +20,10 @@ export function downloadText(
 }
 
 function csvCell(value: string): string {
-  if (/[",\r\n;]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
-  return value;
+  // Evita inyección de fórmulas al abrir el CSV en Excel/Sheets.
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\r\n;]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`;
+  return safe;
 }
 
 /** Genera un CSV con BOM (Excel lo abre bien) y separador coma. */

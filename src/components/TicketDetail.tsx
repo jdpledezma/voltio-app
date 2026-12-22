@@ -1,9 +1,17 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { useDialogFocus, useScrollLock } from '../lib/dialog';
 import { fullDateLabel, timeLabel } from '../lib/dates';
 import { buildReport } from '../lib/report';
 import { fmtQty } from '../lib/text';
-import { copyTicketReport, deleteTicket, detailTicket, detailTicketId, startEdit } from '../state/store';
-import { IconBack, IconChevronRight, IconCopy, IconEdit, IconTrash } from './Icons';
+import {
+  copyTicketReport,
+  deleteTicket,
+  detailTicket,
+  dismissOverlay,
+  shareTicketReport,
+  startEdit,
+} from '../state/store';
+import { IconBack, IconChevronRight, IconCopy, IconEdit, IconShare, IconTrash } from './Icons';
 
 function InfoSection({ title, rows }: { title: string; rows: [string, string][] }) {
   const filled = rows.filter(([, value]) => value && value.trim());
@@ -26,38 +34,49 @@ function InfoSection({ title, rows }: { title: string; rows: [string, string][] 
 export function TicketDetail() {
   const record = detailTicket.value;
   const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const deleteLinkRef = useRef<HTMLButtonElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+
+  useScrollLock();
+  useDialogFocus(overlayRef, {
+    onEscape: () => {
+      if (confirming) setConfirming(false);
+      else dismissOverlay('detail');
+    },
+  });
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (confirming) setConfirming(false);
-      else detailTicketId.value = null;
-    };
-    document.addEventListener('keydown', onKey);
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = previousOverflow;
-    };
+    if (confirming) cancelRef.current?.focus();
   }, [confirming]);
 
   if (!record) return null;
-
   const work = record;
   const edited = work.updatedAt && work.updatedAt !== work.createdAt;
 
+  async function onDelete() {
+    if (deleting) return;
+    setDeleting(true);
+    await deleteTicket(work.id);
+    setDeleting(false);
+  }
+
   return (
-    <div class="overlay" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div
+      class="overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="detail-title"
+      ref={overlayRef}
+    >
       <header class="overlay-head">
         <div class="overlay-bar">
           <button
             type="button"
             class="icon-btn"
             aria-label="Volver"
-            onClick={() => {
-              detailTicketId.value = null;
-            }}
+            onClick={() => dismissOverlay('detail')}
           >
             <IconBack />
           </button>
@@ -142,49 +161,66 @@ export function TicketDetail() {
         <div class="detail-actions">
           <button
             type="button"
-            class="btn btn-primary btn-block"
+            class="btn btn-action btn-block btn-lg"
             onClick={() => {
-              void copyTicketReport(work);
+              void shareTicketReport(work);
             }}
           >
-            <IconCopy size={18} />
-            Copiar reporte
+            <IconShare size={19} />
+            Compartir reporte
           </button>
           <div class="detail-actions-row">
+            <button
+              type="button"
+              class="btn btn-outline"
+              onClick={() => {
+                void copyTicketReport(work);
+              }}
+            >
+              <IconCopy size={18} />
+              Copiar
+            </button>
             <button type="button" class="btn btn-outline" onClick={() => startEdit(work)}>
               <IconEdit size={18} />
               Editar
             </button>
-            <button
-              type="button"
-              class="btn btn-danger-outline"
-              onClick={() => setConfirming(true)}
-            >
-              <IconTrash size={18} />
-              Eliminar
-            </button>
           </div>
         </div>
 
-        {confirming && (
+        {!confirming ? (
+          <button
+            type="button"
+            class="link-danger"
+            ref={deleteLinkRef}
+            onClick={() => setConfirming(true)}
+          >
+            <IconTrash size={16} />
+            Eliminar ticket
+          </button>
+        ) : (
           <div class="confirm-box" role="alertdialog" aria-label="Confirmar eliminación">
-            <p>¿Eliminar este ticket del historial? Esta acción no se puede deshacer.</p>
+            <p>¿Eliminar este ticket del historial? Podrás deshacerlo unos segundos desde el aviso.</p>
             <div class="confirm-actions">
               <button
                 type="button"
                 class="btn btn-outline btn-sm"
-                onClick={() => setConfirming(false)}
+                ref={cancelRef}
+                onClick={() => {
+                  setConfirming(false);
+                  window.setTimeout(() => deleteLinkRef.current?.focus(), 0);
+                }}
               >
                 Cancelar
               </button>
               <button
                 type="button"
                 class="btn btn-danger btn-sm"
+                disabled={deleting}
                 onClick={() => {
-                  void deleteTicket(work.id);
+                  void onDelete();
                 }}
               >
-                Eliminar
+                {deleting ? 'Eliminando…' : 'Eliminar'}
               </button>
             </div>
           </div>

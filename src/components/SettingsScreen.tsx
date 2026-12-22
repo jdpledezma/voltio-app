@@ -1,22 +1,36 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { buildBackup, parseBackup } from '../lib/backup';
-import { localDateKey } from '../lib/dates';
-import { downloadText } from '../lib/download';
+import { useRef, useState } from 'preact/hooks';
+import { MAX_BACKUP_BYTES, parseBackup } from '../lib/backup';
+import { useDialogFocus, useScrollLock } from '../lib/dialog';
+import { fullDateLabel, timeLabel } from '../lib/dates';
+import { detectInstallPlatform } from '../lib/install';
+import { normalizeText } from '../lib/text';
 import type { Material, MaterialUnit } from '../lib/types';
 import {
+  backupDirty,
+  backupMeta,
   canInstall,
+  dismissOverlay,
+  enablePersistentStorage,
+  exportBackup,
+  exportPreImportBackup,
+  flushSettings,
   importBackupData,
   legacyInfo,
   migrateLegacyData,
   promptInstall,
+  refreshStorageInfo,
   replayWelcome,
+  retrySettingsSave,
   settings,
-  settingsVisible,
+  settingsSaveState,
+  storageInfo,
+  storagePersisted,
   tickets,
   toast,
   updateSettings,
 } from '../state/store';
 import {
+  IconAlert,
   IconBack,
   IconCheck,
   IconChevronDown,
@@ -25,6 +39,7 @@ import {
   IconEdit,
   IconInstall,
   IconPlus,
+  IconShield,
   IconTrash,
   IconUpload,
   IconX,
@@ -39,22 +54,32 @@ interface MaterialDraft {
   unit: MaterialUnit;
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function SettingsScreen() {
   const [view, setView] = useState<View>('main');
   const [newFault, setNewFault] = useState('');
   const [pendingImport, setPendingImport] = useState<{ fileName: string; json: string } | null>(
     null,
   );
+  const [importing, setImporting] = useState(false);
   const [matDraft, setMatDraft] = useState<MaterialDraft | null>(null);
   const [deleteCode, setDeleteCode] = useState<string | null>(null);
+  const [catalogQuery, setCatalogQuery] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
 
   const s = settings.value;
   const isCatalog = view === 'catalog';
+  const installPlatform = detectInstallPlatform();
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+  useScrollLock();
+  useDialogFocus(overlayRef, {
+    onEscape: () => {
       if (pendingImport) {
         setPendingImport(null);
         return;
@@ -71,16 +96,9 @@ export function SettingsScreen() {
         setView('main');
         return;
       }
-      settingsVisible.value = false;
-    };
-    document.addEventListener('keydown', onKey);
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = previousOverflow;
-    };
-  }, [isCatalog, pendingImport, matDraft, deleteCode]);
+      dismissOverlay('settings');
+    },
+  });
 
   // ---- Ajustes principales ----
 
@@ -95,18 +113,12 @@ export function SettingsScreen() {
     setNewFault('');
   }
 
-  function exportBackup() {
-    const json = buildBackup(settings.value, tickets.value);
-    downloadText(`voltio-respaldo-${localDateKey(new Date())}.json`, json, 'application/json');
-    toast('Respaldo exportado.', 'success');
-  }
-
   function onImportFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
-    if (file.size > 15 * 1024 * 1024) {
+    if (file.size > MAX_BACKUP_BYTES) {
       toast('El archivo es demasiado grande para ser un respaldo.', 'error');
       return;
     }
@@ -119,16 +131,32 @@ export function SettingsScreen() {
   }
 
   async function confirmImport() {
-    if (!pendingImport) return;
+    if (!pendingImport || importing) return;
     const parsed = parseBackup(pendingImport.json);
     if (!parsed) {
-      toast('El archivo no es un respaldo válido de Voltio.', 'error', 3400);
+      toast('El archivo no es un respaldo válido o compatible de Voltio.', 'error', 3800);
       setPendingImport(null);
       return;
     }
-    await importBackupData(parsed);
-    setPendingImport(null);
-    setView('main');
+    const hadLocalData = tickets.value.length > 0 || Boolean(settings.value.technician);
+    // Red de seguridad síncrona dentro del gesto del usuario: se descarga antes de reemplazar.
+    if (hadLocalData && !exportPreImportBackup()) {
+      toast(
+        'No se pudo descargar la copia de seguridad previa. La importación se canceló para proteger tus datos.',
+        'error',
+        4800,
+      );
+      setPendingImport(null);
+      return;
+    }
+    setImporting(true);
+    const ok = await importBackupData(parsed);
+    setImporting(false);
+    if (ok) {
+      setPendingImport(null);
+      setView('main');
+      void refreshStorageInfo();
+    }
   }
 
   // ---- Catálogo ----
@@ -169,7 +197,8 @@ export function SettingsScreen() {
     const nextCatalog = matDraft.originalCode
       ? catalog.map((m) => (m.code === matDraft.originalCode ? next : m))
       : [...catalog, next];
-    await updateSettings({ catalog: nextCatalog });
+    const ok = await updateSettings({ catalog: nextCatalog });
+    if (!ok) return;
     setMatDraft(null);
     toast(matDraft.originalCode ? 'Material actualizado.' : 'Material agregado.', 'success');
   }
@@ -179,18 +208,51 @@ export function SettingsScreen() {
       toast('Debe quedar al menos un material en el catálogo.', 'info');
       return;
     }
-    await updateSettings({
+    const ok = await updateSettings({
       catalog: settings.value.catalog.filter((m) => m.code !== code),
     });
+    if (!ok) return;
     setDeleteCode(null);
     if (matDraft?.originalCode === code) setMatDraft(null);
     toast('Material eliminado.', 'info');
   }
 
+  // ---- Estado de respaldo ----
+
+  const hasTickets = tickets.value.length > 0;
+  const dirty = backupDirty.value;
+  const meta = backupMeta.value;
+  const backupTone = !hasTickets ? 'neutral' : dirty ? 'warn' : 'ok';
+  const backupTitle = !hasTickets
+    ? 'Aún no hay tickets que respaldar'
+    : dirty
+      ? 'Tienes cambios sin respaldar'
+      : 'Respaldo al día';
+  const lastBackupText = meta.lastBackupAt
+    ? `${fullDateLabel(meta.lastBackupAt)} · ${timeLabel(meta.lastBackupAt)}`
+    : 'Nunca';
+  const persisted = storagePersisted.value;
+  const estimate = storageInfo.value;
+  const saveState = settingsSaveState.value;
+  const normalizedCatalogQuery = normalizeText(catalogQuery);
+  const visibleCatalog = normalizedCatalogQuery
+    ? s.catalog.filter(
+        (m) =>
+          normalizeText(m.name).includes(normalizedCatalogQuery) ||
+          normalizeText(m.code).includes(normalizedCatalogQuery),
+      )
+    : s.catalog;
+
   // ---- Render ----
 
   return (
-    <div class="overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div
+      class="overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-title"
+      ref={overlayRef}
+    >
       <header class="overlay-head">
         <div class="overlay-bar">
           <button
@@ -203,7 +265,7 @@ export function SettingsScreen() {
                 setMatDraft(null);
                 setDeleteCode(null);
               } else {
-                settingsVisible.value = false;
+                dismissOverlay('settings');
               }
             }}
           >
@@ -227,11 +289,22 @@ export function SettingsScreen() {
             </button>
           </div>
 
+          <div class="search-field search-field-flat">
+            <input
+              class="search-input"
+              type="search"
+              placeholder="Buscar en el catálogo..."
+              aria-label="Buscar en el catálogo"
+              value={catalogQuery}
+              onInput={(event) => setCatalogQuery(event.currentTarget.value)}
+            />
+          </div>
+
           {matDraft && (
             <form
               class="mat-form"
-              onSubmit={(e) => {
-                e.preventDefault();
+              onSubmit={(event) => {
+                event.preventDefault();
                 void saveMaterial();
               }}
             >
@@ -248,7 +321,7 @@ export function SettingsScreen() {
                     autocomplete="off"
                     autocapitalize="characters"
                     value={matDraft.code}
-                    onInput={(e) => setMatDraft({ ...matDraft, code: e.currentTarget.value })}
+                    onInput={(event) => setMatDraft({ ...matDraft, code: event.currentTarget.value })}
                   />
                 </label>
                 <label class="field">
@@ -257,10 +330,10 @@ export function SettingsScreen() {
                     <select
                       class="input select"
                       value={matDraft.unit}
-                      onChange={(e) =>
+                      onChange={(event) =>
                         setMatDraft({
                           ...matDraft,
-                          unit: e.currentTarget.value === 'm' ? 'm' : 'u',
+                          unit: event.currentTarget.value === 'm' ? 'm' : 'u',
                         })
                       }
                     >
@@ -280,14 +353,14 @@ export function SettingsScreen() {
                   autocomplete="off"
                   autocapitalize="characters"
                   value={matDraft.name}
-                  onInput={(e) => setMatDraft({ ...matDraft, name: e.currentTarget.value })}
+                  onInput={(event) => setMatDraft({ ...matDraft, name: event.currentTarget.value })}
                 />
               </label>
               <div class="mat-form-actions">
                 <button type="button" class="btn btn-outline" onClick={() => setMatDraft(null)}>
                   Cancelar
                 </button>
-                <button type="submit" class="btn btn-primary">
+                <button type="submit" class="btn btn-action">
                   <IconCheck size={18} />
                   Guardar
                 </button>
@@ -296,7 +369,10 @@ export function SettingsScreen() {
           )}
 
           <ul class="group-list cat-list">
-            {s.catalog.map((material) => (
+            {visibleCatalog.length === 0 && (
+              <li class="cat-empty">Sin materiales que coincidan con “{catalogQuery.trim()}”.</li>
+            )}
+            {visibleCatalog.map((material) => (
               <li key={material.code} class="chip-row cat-row">
                 {deleteCode === material.code ? (
                   <>
@@ -368,14 +444,161 @@ export function SettingsScreen() {
                   placeholder="Ej: Juan Pérez"
                   autocomplete="off"
                   autocapitalize="words"
+                  maxLength={120}
                   value={s.technician}
-                  onInput={(e) => {
-                    void updateSettings({ technician: e.currentTarget.value });
+                  onInput={(event) => {
+                    void updateSettings({ technician: event.currentTarget.value }, { immediate: false });
+                  }}
+                  onBlur={() => {
+                    void flushSettings();
                   }}
                 />
               </label>
+              <div class={`save-state save-state-${saveState}`} role="status" aria-live="polite">
+                {saveState === 'saving' && 'Guardando…'}
+                {saveState === 'saved' && (
+                  <>
+                    <IconCheck size={15} /> Guardado en este dispositivo
+                  </>
+                )}
+                {saveState === 'error' && (
+                  <>
+                    <IconAlert size={15} /> No se pudo guardar.
+                    <button
+                      type="button"
+                      class="link-btn"
+                      onClick={() => {
+                        void retrySettingsSave();
+                      }}
+                    >
+                      Reintentar
+                    </button>
+                  </>
+                )}
+                {saveState === 'idle' && 'Se autocompleta en cada ticket nuevo.'}
+              </div>
             </div>
-            <p class="hint">Se autocompleta en cada ticket nuevo.</p>
+          </section>
+
+          <section class="settings-group">
+            <h2 class="settings-heading">Datos y respaldo</h2>
+
+            <div class={`backup-card backup-card-${backupTone}`}>
+              <div class="backup-status">
+                <span class="backup-icon" aria-hidden="true">
+                  {backupTone === 'warn' ? <IconAlert size={20} /> : <IconShield size={20} />}
+                </span>
+                <div>
+                  <strong>{backupTitle}</strong>
+                  <span>
+                    Último respaldo: {lastBackupText} · {tickets.value.length} ticket
+                    {tickets.value.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+              </div>
+              <div class="backup-storage">
+                <span>
+                  {persisted === true
+                    ? 'Almacenamiento protegido contra limpieza automática.'
+                    : persisted === false
+                      ? 'El navegador podría borrar estos datos si necesita espacio.'
+                      : 'No se pudo verificar la protección del almacenamiento.'}
+                  {estimate && estimate.usage > 0 ? ` Usas ${formatBytes(estimate.usage)}.` : ''}
+                </span>
+                {persisted !== true && (
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onClick={() => {
+                      void enablePersistentStorage();
+                    }}
+                  >
+                    Proteger almacenamiento
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {legacyInfo.value.tickets > 0 && (
+              <div class="legacy-box">
+                <p>
+                  Se detectaron {legacyInfo.value.tickets} ticket
+                  {legacyInfo.value.tickets === 1 ? '' : 's'} de la versión anterior.
+                </p>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-block btn-sm"
+                  onClick={() => {
+                    void migrateLegacyData();
+                  }}
+                >
+                  Migrar datos anteriores
+                </button>
+              </div>
+            )}
+
+            {pendingImport ? (
+              <div class="confirm-box" role="alertdialog" aria-label="Confirmar importación">
+                <p>
+                  Se reemplazarán los tickets y ajustes actuales con “{pendingImport.fileName}”. Antes
+                  se descargará una copia de seguridad de tus datos actuales.
+                </p>
+                <div class="confirm-actions">
+                  <button
+                    type="button"
+                    class="btn btn-outline btn-sm"
+                    disabled={importing}
+                    onClick={() => setPendingImport(null)}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm"
+                    disabled={importing}
+                    onClick={() => {
+                      void confirmImport();
+                    }}
+                  >
+                    {importing ? 'Importando…' : 'Reemplazar datos'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div class="settings-actions-row">
+                <button
+                  type="button"
+                  class={`btn ${dirty || !hasTickets ? 'btn-action' : 'btn-outline'}`}
+                  onClick={() => {
+                    exportBackup();
+                  }}
+                >
+                  <IconDownload size={18} />
+                  Exportar
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline"
+                  onClick={() => fileRef.current?.click()}
+                >
+                  <IconUpload size={18} />
+                  Importar
+                </button>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="application/json,.json"
+                  class="sr-only"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  onChange={onImportFile}
+                />
+              </div>
+            )}
+            <p class="hint">
+              Los datos se guardan solo en este dispositivo. Al importar, se descarga primero una
+              copia de seguridad de tus datos actuales y luego se reemplazan tickets y ajustes.
+            </p>
           </section>
 
           <section class="settings-group">
@@ -403,8 +626,8 @@ export function SettingsScreen() {
             )}
             <form
               class="inline-form"
-              onSubmit={(e) => {
-                e.preventDefault();
+              onSubmit={(event) => {
+                event.preventDefault();
                 void addFault();
               }}
             >
@@ -416,7 +639,7 @@ export function SettingsScreen() {
                 autocomplete="off"
                 autocapitalize="characters"
                 value={newFault}
-                onInput={(e) => setNewFault(e.currentTarget.value)}
+                onInput={(event) => setNewFault(event.currentTarget.value)}
               />
               <button type="submit" class="btn btn-outline">
                 <IconPlus size={18} />
@@ -443,79 +666,6 @@ export function SettingsScreen() {
           </section>
 
           <section class="settings-group">
-            <h2 class="settings-heading">Datos y respaldo</h2>
-
-            {legacyInfo.value.tickets > 0 && (
-              <div class="legacy-box">
-                <p>
-                  Se detectaron {legacyInfo.value.tickets} ticket
-                  {legacyInfo.value.tickets === 1 ? '' : 's'} de la versión anterior.
-                </p>
-                <button
-                  type="button"
-                  class="btn btn-outline btn-block"
-                  onClick={() => {
-                    void migrateLegacyData();
-                  }}
-                >
-                  Migrar datos anteriores
-                </button>
-              </div>
-            )}
-
-            {pendingImport ? (
-              <div class="confirm-box" role="alertdialog" aria-label="Confirmar importación">
-                <p>
-                  Se reemplazarán los tickets y ajustes actuales con “{pendingImport.fileName}”.
-                </p>
-                <div class="confirm-actions">
-                  <button
-                    type="button"
-                    class="btn btn-outline btn-sm"
-                    onClick={() => setPendingImport(null)}
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-danger btn-sm"
-                    onClick={() => {
-                      void confirmImport();
-                    }}
-                  >
-                    Importar
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div class="settings-actions-row">
-                <button type="button" class="btn btn-outline" onClick={exportBackup}>
-                  <IconDownload size={18} />
-                  Exportar
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-outline"
-                  onClick={() => fileRef.current?.click()}
-                >
-                  <IconUpload size={18} />
-                  Importar
-                </button>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="application/json,.json"
-                  class="sr-only"
-                  tabIndex={-1}
-                  aria-hidden="true"
-                  onChange={onImportFile}
-                />
-              </div>
-            )}
-            <p class="hint">Los datos se guardan solo en este dispositivo.</p>
-          </section>
-
-          <section class="settings-group">
             <h2 class="settings-heading">Aplicación</h2>
             <div class="group-list">
               {canInstall.value && (
@@ -535,7 +685,13 @@ export function SettingsScreen() {
                 <IconChevronRight size={18} />
               </button>
             </div>
-            <p class="settings-version">Voltio 1.0.0</p>
+            {installPlatform === 'ios' && !canInstall.value && (
+              <p class="hint">
+                Para instalar en iPhone o iPad: toca Compartir en Safari y elige «Añadir a pantalla
+                de inicio».
+              </p>
+            )}
+            <p class="settings-version">Voltio {__APP_VERSION__}</p>
           </section>
         </div>
       )}

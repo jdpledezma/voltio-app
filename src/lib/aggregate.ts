@@ -21,6 +21,14 @@ export interface DateRange {
   end: Date;
 }
 
+export interface MaterialUnitGroup {
+  unit: MaterialUnit;
+  label: string;
+  items: MaterialAggregate[];
+  /** Tickets distintos que aportaron al menos un material de esta unidad. */
+  ticketCount: number;
+}
+
 export function isInRange(iso: string, range?: DateRange): boolean {
   if (!range) return true;
   const d = new Date(iso);
@@ -69,4 +77,29 @@ export function aggregateMaterials(
   }
   list.sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name, 'es'));
   return list;
+}
+
+/**
+ * Agrupa los totales por unidad para no comparar ni mezclar metros con unidades.
+ * Las unidades van primero; dentro de cada grupo, de mayor a menor cantidad.
+ */
+export function groupAggregatesByUnit(aggregates: MaterialAggregate[]): MaterialUnitGroup[] {
+  const groups: MaterialUnitGroup[] = [];
+  for (const unit of ['u', 'm'] as const) {
+    const items = aggregates
+      .filter((agg) => agg.unit === unit)
+      .sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name, 'es'));
+    if (!items.length) continue;
+    const ticketIds = new Set<string>();
+    for (const item of items) {
+      for (const entry of item.items) ticketIds.add(entry.ticketId);
+    }
+    groups.push({
+      unit,
+      label: unit === 'm' ? 'Metros' : 'Unidades',
+      items,
+      ticketCount: ticketIds.size,
+    });
+  }
+  return groups;
 }

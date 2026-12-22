@@ -1,22 +1,38 @@
 import { computed, effect, signal } from '@preact/signals';
-import { sanitizeSettings, type ParsedBackup } from '../lib/backup';
-import { copyText, readClipboard } from '../lib/clipboard';
 import {
+  buildBackup,
+  parseBackup,
+  sanitizeSettings,
+  ticketsFingerprint,
+  type ParsedBackup,
+} from '../lib/backup';
+import { copyText, readClipboard } from '../lib/clipboard';
+import { localDateKey } from '../lib/dates';
+import {
+  checkPersistedStorage,
   dbAddTickets,
   dbDeleteTicket,
+  dbGetBackupMeta,
   dbGetSettings,
   dbGetTickets,
+  dbImportBackup,
+  dbPutBackupMeta,
   dbPutSettings,
   dbPutTicket,
-  dbReplaceTickets,
+  getStorageEstimate,
+  requestPersistedStorage,
 } from '../lib/db';
 import { DEFAULT_SETTINGS } from '../lib/defaults';
+import { downloadText } from '../lib/download';
 import { buildLegacyRecords, readLegacyInfo } from '../lib/legacy';
 import { parseTicketText } from '../lib/parse';
 import { buildReport } from '../lib/report';
+import { shareOrCopyText } from '../lib/share';
 import {
+  EMPTY_BACKUP_META,
   FIELD_KEYS,
   emptyFields,
+  type BackupMeta,
   type Settings,
   type TicketFields,
   type TicketMaterials,
@@ -25,11 +41,27 @@ import {
 
 export type Tab = 'inicio' | 'materiales' | 'historial';
 export type ToastKind = 'success' | 'error' | 'info';
+export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
+export type OverlayKind = 'detail' | 'settings' | 'material' | 'parseReview';
+export type FormErrorKey = 'ticket' | 'cliente';
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 export interface Toast {
   id: number;
   message: string;
   kind: ToastKind;
+  action?: ToastAction;
+}
+
+export interface GeneratedInfo {
+  record: TicketRecord;
+  report: string;
+  copied: boolean;
+  mode: 'created' | 'updated';
 }
 
 // ---------------------------------------------------------------------------
@@ -37,15 +69,23 @@ export interface Toast {
 // ---------------------------------------------------------------------------
 
 export const ready = signal(false);
+export const storageError = signal<string | null>(null);
 export const settings = signal<Settings>({ ...DEFAULT_SETTINGS });
 export const tickets = signal<TicketRecord[]>([]);
 export const tab = signal<Tab>('inicio');
 export const welcomeVisible = signal(false);
 export const settingsVisible = signal(false);
 export const detailTicketId = signal<string | null>(null);
+export const materialModalOpen = signal(false);
+export const parseReview = signal<Partial<TicketFields> | null>(null);
+export const lastGenerated = signal<GeneratedInfo | null>(null);
 export const toasts = signal<Toast[]>([]);
 export const legacyInfo = signal<{ tickets: number }>({ tickets: 0 });
 export const canInstall = signal(false);
+export const backupMeta = signal<BackupMeta>({ ...EMPTY_BACKUP_META });
+export const storagePersisted = signal<boolean | null>(null);
+export const storageInfo = signal<{ usage: number; quota: number } | null>(null);
+export const settingsSaveState = signal<SaveState>('idle');
 
 /** Campos del formulario de ticket. */
 export const form = signal<TicketFields>(emptyFields());
@@ -53,6 +93,7 @@ export const rawText = signal('');
 export const selectedMaterials = signal<Record<string, TicketMaterials>>({});
 export const editingId = signal<string | null>(null);
 export const tipoFallaOther = signal(false);
+export const formErrors = signal<Partial<Record<FormErrorKey, string>>>({});
 /** Campos recién autocompletados por "Extraer datos" (para resaltarlos). */
 export const parsedFields = signal<Set<keyof TicketFields>>(new Set());
 
@@ -62,18 +103,147 @@ export const detailTicket = computed<TicketRecord | null>(() => {
   return tickets.value.find((t) => t.id === id) ?? null;
 });
 
+/** Hay tickets cuyo contenido cambió después del último respaldo manual. */
+export const backupDirty = computed(() => {
+  const list = tickets.value;
+  if (!list.length) return false;
+  return backupMeta.value.lastBackupFingerprint !== ticketsFingerprint(list);
+});
+
+// ---------------------------------------------------------------------------
+// Historial de overlays (botón atrás físico / del navegador)
+// ---------------------------------------------------------------------------
+
+interface VoltioHistoryState {
+  __voltioTab?: Tab;
+  __voltioOverlay?: OverlayKind;
+  [key: string]: unknown;
+}
+
+let activeOverlay: OverlayKind | null = null;
+
+function currentHistoryState(): VoltioHistoryState {
+  const raw = window.history.state;
+  return raw && typeof raw === 'object' ? (raw as VoltioHistoryState) : {};
+}
+
+function isTab(value: unknown): value is Tab {
+  return value === 'inicio' || value === 'materiales' || value === 'historial';
+}
+
+function tabFromHash(): Tab {
+  const hash = window.location.hash.replace('#', '').toLowerCase();
+  return hash === 'historial' || hash === 'materiales' ? hash : 'inicio';
+}
+
+function tabFromLocation(): Tab {
+  const fromState = currentHistoryState().__voltioTab;
+  return isTab(fromState) ? fromState : tabFromHash();
+}
+
+function tabUrl(next: Tab): string {
+  return next === 'inicio'
+    ? `${window.location.pathname}${window.location.search}`
+    : `${window.location.pathname}${window.location.search}#${next}`;
+}
+
+function closeOverlaySignals(kind: OverlayKind): void {
+  if (kind === 'detail') detailTicketId.value = null;
+  else if (kind === 'settings') settingsVisible.value = false;
+  else if (kind === 'material') materialModalOpen.value = false;
+  else if (kind === 'parseReview') parseReview.value = null;
+}
+
+function pushOverlay(kind: OverlayKind): void {
+  if (activeOverlay === kind) return;
+  window.history.pushState(
+    { ...currentHistoryState(), __voltioTab: tab.value, __voltioOverlay: kind },
+    '',
+  );
+  activeOverlay = kind;
+}
+
+/** Cierra el overlay activo y deja la entrada actual apuntando a la pestaña visible. */
+function dropActiveOverlay(): void {
+  if (!activeOverlay) return;
+  const kind = activeOverlay;
+  activeOverlay = null;
+  closeOverlaySignals(kind);
+  const state = { ...currentHistoryState(), __voltioTab: tab.value };
+  delete state.__voltioOverlay;
+  window.history.replaceState(state, '', window.location.href);
+}
+
+function replaceTabHistory(next: Tab): void {
+  tab.value = next;
+  const state = { ...currentHistoryState(), __voltioTab: next };
+  delete state.__voltioOverlay;
+  window.history.replaceState(state, '', tabUrl(next));
+}
+
+/** Cierra un overlay respetando el historial para que "atrás" y la UI coincidan. */
+export function dismissOverlay(kind: OverlayKind): void {
+  if (activeOverlay === kind && currentHistoryState().__voltioOverlay === kind) {
+    // popstate se encarga de cerrar la señal activa y de recalcular la pestaña.
+    window.history.back();
+    return;
+  }
+  if (activeOverlay === kind) activeOverlay = null;
+  closeOverlaySignals(kind);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('popstate', () => {
+    if (activeOverlay) {
+      const kind = activeOverlay;
+      activeOverlay = null;
+      closeOverlaySignals(kind);
+    }
+    tab.value = tabFromLocation();
+  });
+}
+
+export function openTicketDetail(id: string): void {
+  detailTicketId.value = id;
+  pushOverlay('detail');
+}
+
+export function openSettings(): void {
+  settingsVisible.value = true;
+  pushOverlay('settings');
+}
+
+export function openMaterialModal(): void {
+  materialModalOpen.value = true;
+  pushOverlay('material');
+}
+
+export function closeParseReview(): void {
+  dismissOverlay('parseReview');
+}
+
 // ---------------------------------------------------------------------------
 // Toasts
 // ---------------------------------------------------------------------------
 
 let toastSeq = 0;
 
-export function toast(message: string, kind: ToastKind = 'info', ms = 2600): void {
+export function toast(
+  message: string,
+  kind: ToastKind = 'info',
+  ms = 2800,
+  action?: ToastAction,
+): void {
   const id = ++toastSeq;
-  toasts.value = [...toasts.value, { id, message, kind }];
+  toasts.value = [...toasts.value, { id, message, kind, action }];
+  const duration = action ? Math.max(ms, 8000) : kind === 'error' ? Math.max(ms, 4200) : ms;
   window.setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
-  }, ms);
+  }, duration);
+}
+
+export function dismissToast(id: number): void {
+  toasts.value = toasts.value.filter((t) => t.id !== id);
 }
 
 // ---------------------------------------------------------------------------
@@ -191,12 +361,28 @@ window.addEventListener('pagehide', () => {
   if (hydrated) saveDraftNow();
 });
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && hydrated) {
+    saveDraftNow();
+    if (settingsDirty) void flushSettings();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Formulario
 // ---------------------------------------------------------------------------
 
 export function setField<K extends keyof TicketFields>(key: K, value: TicketFields[K]): void {
   form.value = { ...form.value, [key]: value };
+  if (key === 'ticket' && formErrors.value.ticket) {
+    const next = { ...formErrors.value };
+    delete next.ticket;
+    formErrors.value = next;
+  } else if (key === 'cliente' && formErrors.value.cliente) {
+    const next = { ...formErrors.value };
+    delete next.cliente;
+    formErrors.value = next;
+  }
   if (parsedFields.value.has(key)) {
     const next = new Set(parsedFields.value);
     next.delete(key);
@@ -211,6 +397,15 @@ export function resetForm(): void {
   editingId.value = null;
   tipoFallaOther.value = false;
   parsedFields.value = new Set();
+  formErrors.value = {};
+  parseReview.value = null;
+}
+
+/** Vuelve al formulario limpio desde la pantalla de éxito. */
+export function startNewTicket(): void {
+  lastGenerated.value = null;
+  resetForm();
+  window.scrollTo({ top: 0 });
 }
 
 export function setMaterialQty(code: string, qty: number): void {
@@ -229,6 +424,29 @@ export function setMaterialQty(code: string, qty: number): void {
     ...current,
     [code]: { code, name: info.name, unit: info.unit, qty: q },
   };
+}
+
+/** Agrega un material que no está en el catálogo (código escrito a mano). */
+export function addCustomMaterial(codeInput: string, nameInput: string, unit: TicketMaterials['unit']): boolean {
+  const code = codeInput.trim().toUpperCase().slice(0, 100);
+  const name = nameInput.trim().slice(0, 200);
+  if (!code || !name) return false;
+  const catalogMatch = settings.value.catalog.find((m) => m.code.toLowerCase() === code.toLowerCase());
+  if (catalogMatch) {
+    setMaterialQty(catalogMatch.code, (selectedMaterials.value[catalogMatch.code]?.qty ?? 0) + 1);
+    return true;
+  }
+  const current = selectedMaterials.value;
+  selectedMaterials.value = {
+    ...current,
+    [code]: {
+      code,
+      name,
+      unit,
+      qty: (current[code]?.qty ?? 0) + 1,
+    },
+  };
+  return true;
 }
 
 export function collectMaterials(): TicketMaterials[] {
@@ -275,9 +493,10 @@ export function applyParsedData(parsed: Partial<TicketFields>): number {
   }
   form.value = next;
   parsedFields.value = new Set(keys);
+  formErrors.value = {};
   window.setTimeout(() => {
     parsedFields.value = new Set();
-  }, 2800);
+  }, 3600);
   return keys.length;
 }
 
@@ -296,25 +515,54 @@ export async function handlePasteFromClipboard(): Promise<boolean> {
   return true;
 }
 
+/** Analiza el texto y abre la revisión; no sobrescribe el formulario todavía. */
 export function handleExtractData(): boolean {
   if (!rawText.value.trim()) {
     toast('Pega primero el mensaje del ticket.', 'error');
     return false;
   }
   const parsed = parseTicketText(rawText.value);
-  const count = applyParsedData(parsed);
+  const count = FIELD_KEYS.filter((key) => String(parsed[key] ?? '').trim().length > 0).length;
   if (!count) {
-    toast('No se detectaron datos en el texto. Verifica el formato.', 'error', 3200);
+    toast('No se detectaron datos en el texto. Verifica el formato.', 'error', 3600);
     return false;
   }
-  toast(`Datos extraídos: ${count} campo${count === 1 ? '' : 's'}.`, 'success');
+  parseReview.value = parsed;
+  pushOverlay('parseReview');
   return true;
+}
+
+export function confirmParsedData(selected?: Partial<TicketFields>): void {
+  const parsed = selected ?? parseReview.value;
+  if (!parsed) {
+    parseReview.value = null;
+    dismissOverlay('parseReview');
+    return;
+  }
+  const count = applyParsedData(parsed);
+  parseReview.value = null;
+  dismissOverlay('parseReview');
+  toast(
+    count
+      ? `${count} campo${count === 1 ? '' : 's'} aplicado${count === 1 ? '' : 's'}. Revisa y ajusta si hace falta.`
+      : 'No había campos para aplicar.',
+    count ? 'success' : 'info',
+  );
 }
 
 function makeId(): string {
   const c = globalThis.crypto as Crypto | undefined;
   if (c && typeof c.randomUUID === 'function') return c.randomUUID();
   return `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function validateFields(fields: TicketFields): Partial<Record<FormErrorKey, string>> {
+  const errors: Partial<Record<FormErrorKey, string>> = {};
+  if (!fields.ticket.trim() && !fields.cliente.trim()) {
+    errors.ticket = 'Ingresa el N° de ticket o el nombre del cliente.';
+    errors.cliente = 'Falta el nombre del cliente o el N° de ticket.';
+  }
+  return errors;
 }
 
 export async function generateTicket(): Promise<boolean> {
@@ -327,8 +575,17 @@ export async function generateTicket(): Promise<boolean> {
     }
   }
 
-  if (!fields.ticket && !fields.cliente) {
-    toast('Ingresa al menos el N° de ticket o el nombre del cliente.', 'error');
+  const errors = validateFields(fields);
+  if (Object.keys(errors).length) {
+    formErrors.value = errors;
+    toast(errors.ticket ?? 'Completa los datos mínimos del ticket.', 'error');
+    window.setTimeout(() => {
+      // En el DOM el cliente aparece antes que el número de ticket.
+      const target = document.getElementById(
+        errors.cliente ? 'field-cliente' : 'field-ticket',
+      );
+      target?.focus({ preventScroll: false });
+    }, 0);
     return false;
   }
 
@@ -345,29 +602,34 @@ export async function generateTicket(): Promise<boolean> {
     materials,
   };
 
-  // Se inicia la copia de inmediato, mientras el navegador aún considera la acción del usuario.
-  const report = buildReport(fields, materials);
-  const copyPromise = copyText(report);
-
+  // Primero persistimos: nunca compartimos un reporte que no se haya guardado.
   try {
     await dbPutTicket(record);
   } catch (err) {
     console.error('Voltio: error guardando el ticket', err);
-    void copyPromise;
-    toast('No se pudo guardar el ticket. Revisa el espacio disponible en el dispositivo.', 'error', 4200);
+    toast('No se pudo guardar el ticket. Revisa el espacio disponible en el dispositivo.', 'error', 4600);
     return false;
   }
 
   upsertTicket(record);
-  const copied = await copyPromise;
+  notifySync('tickets');
+
+  const report = buildReport(fields, materials);
+  const copied = await copyText(report);
+  lastGenerated.value = {
+    record,
+    report,
+    copied,
+    mode: previous ? 'updated' : 'created',
+  };
 
   if (copied) {
     toast(previous ? 'Ticket actualizado. Reporte copiado.' : 'Reporte copiado al portapapeles.');
   } else {
     toast(
       previous
-        ? 'Actualizado. Copia el reporte desde Historial.'
-        : 'Guardado. Copia el reporte desde Historial.',
+        ? 'Actualizado. Comparte o copia el reporte desde aquí.'
+        : 'Guardado. Comparte o copia el reporte desde aquí.',
       'info',
       3600,
     );
@@ -375,6 +637,26 @@ export async function generateTicket(): Promise<boolean> {
 
   resetForm();
   return true;
+}
+
+export async function shareGeneratedReport(): Promise<void> {
+  const info = lastGenerated.value;
+  if (!info) return;
+  const result = await shareOrCopyText('Reporte Voltio', info.report);
+  if (result === 'copied') {
+    lastGenerated.value = { ...info, copied: true };
+    toast('El sistema no tiene compartir; reporte copiado.', 'success', 3200);
+  } else if (result === 'failed') {
+    toast('No se pudo compartir ni copiar el reporte.', 'error');
+  }
+}
+
+export async function copyGeneratedReport(): Promise<void> {
+  const info = lastGenerated.value;
+  if (!info) return;
+  const ok = await copyText(info.report);
+  if (ok) lastGenerated.value = { ...info, copied: true };
+  toast(ok ? 'Reporte copiado al portapapeles.' : 'No se pudo copiar el reporte.', ok ? 'success' : 'error');
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +677,9 @@ function upsertTicket(record: TicketRecord): void {
 }
 
 export function startEdit(record: TicketRecord): void {
+  dropActiveOverlay();
+  replaceTabHistory('inicio');
+  lastGenerated.value = null;
   editingId.value = record.id;
   const fields = emptyFields();
   for (const key of FIELD_KEYS) {
@@ -415,18 +700,37 @@ export function startEdit(record: TicketRecord): void {
     !!record.tipoFalla &&
     !settings.value.faultTypes.some((f) => f.toLowerCase() === record.tipoFalla.toLowerCase());
   parsedFields.value = new Set();
-  detailTicketId.value = null;
-  settingsVisible.value = false;
-  tab.value = 'inicio';
+  formErrors.value = {};
   window.scrollTo({ top: 0 });
 }
 
 export function switchTab(next: Tab): void {
+  if (next === tab.value) return;
   tab.value = next;
+  window.history.pushState(
+    { ...currentHistoryState(), __voltioTab: next },
+    '',
+    tabUrl(next),
+  );
   window.scrollTo({ top: 0 });
 }
 
+async function restoreDeletedTicket(record: TicketRecord): Promise<void> {
+  try {
+    await dbPutTicket(record);
+  } catch (err) {
+    console.error('Voltio: error restaurando el ticket', err);
+    toast('No se pudo recuperar el ticket. Revisa el espacio disponible.', 'error', 4600);
+    return;
+  }
+  upsertTicket(record);
+  notifySync('tickets');
+  toast('Ticket recuperado.', 'success');
+}
+
 export async function deleteTicket(id: string): Promise<void> {
+  const previous = tickets.value.find((t) => t.id === id);
+  if (!previous) return;
   try {
     await dbDeleteTicket(id);
   } catch (err) {
@@ -435,9 +739,15 @@ export async function deleteTicket(id: string): Promise<void> {
     return;
   }
   tickets.value = tickets.value.filter((t) => t.id !== id);
+  notifySync('tickets');
   if (editingId.value === id) resetForm();
-  if (detailTicketId.value === id) detailTicketId.value = null;
-  toast('Ticket eliminado.', 'info');
+  if (detailTicketId.value === id) dropActiveOverlay();
+  toast('Ticket eliminado.', 'info', 6000, {
+    label: 'Deshacer',
+    onClick: () => {
+      void restoreDeletedTicket(previous);
+    },
+  });
 }
 
 export async function copyTicketReport(record: TicketRecord): Promise<void> {
@@ -446,28 +756,109 @@ export async function copyTicketReport(record: TicketRecord): Promise<void> {
   toast(ok ? 'Reporte copiado al portapapeles.' : 'No se pudo copiar el reporte.', ok ? 'success' : 'error');
 }
 
-// ---------------------------------------------------------------------------
-// Ajustes
-// ---------------------------------------------------------------------------
-
-export async function updateSettings(patch: Partial<Settings>): Promise<void> {
-  const next: Settings = { ...settings.value, ...patch };
-  settings.value = next;
-  try {
-    await dbPutSettings(next);
-  } catch (err) {
-    console.error('Voltio: error guardando ajustes', err);
-    toast('No se pudieron guardar los ajustes.', 'error');
-  }
+export async function shareTicketReport(record: TicketRecord): Promise<void> {
+  const report = buildReport(record, record.materials);
+  const result = await shareOrCopyText('Reporte Voltio', report);
+  if (result === 'copied') toast('El sistema no tiene compartir; reporte copiado.', 'success', 3200);
+  else if (result === 'failed') toast('No se pudo compartir ni copiar el reporte.', 'error');
+  else if (result === 'shared') toast('Reporte compartido.', 'success');
 }
 
-export function completeWelcome(): void {
+// ---------------------------------------------------------------------------
+// Ajustes (cola de escritura con debounce y estado visible)
+// ---------------------------------------------------------------------------
+
+let settingsTimer: number | undefined;
+let settingsSaving: Promise<boolean> | null = null;
+let settingsDirty = false;
+
+async function runSettingsSaveLoop(): Promise<boolean> {
+  while (settingsDirty) {
+    const snapshot = settings.value;
+    settingsDirty = false;
+    settingsSaveState.value = 'saving';
+    try {
+      await dbPutSettings(snapshot);
+    } catch (err) {
+      console.error('Voltio: error guardando ajustes', err);
+      settingsDirty = true;
+      settingsSaveState.value = 'error';
+      toast('No se pudieron guardar los ajustes. Revisa el espacio disponible.', 'error', 4600);
+      return false;
+    }
+  }
+  settingsSaveState.value = 'saved';
+  notifySync('settings');
+  return true;
+}
+
+export async function flushSettings(): Promise<boolean> {
+  if (settingsTimer !== undefined) {
+    window.clearTimeout(settingsTimer);
+    settingsTimer = undefined;
+  }
+  if (!settingsDirty) return settingsSaveState.value !== 'error';
+  if (settingsSaving) return settingsSaving;
+  settingsSaving = runSettingsSaveLoop().finally(() => {
+    settingsSaving = null;
+  });
+  return settingsSaving;
+}
+
+/** Reintenta un guardado de ajustes que había fallado. */
+export function retrySettingsSave(): Promise<boolean> {
+  if (settingsSaveState.value === 'error') settingsSaveState.value = 'saving';
+  return flushSettings();
+}
+
+/**
+ * Actualiza ajustes de forma optimista. Por defecto fuerza el guardado;
+ * los campos de texto usan `immediate: false` para no escribir en cada tecla.
+ */
+export function updateSettings(
+  patch: Partial<Settings>,
+  options: { immediate?: boolean } = {},
+): Promise<boolean> {
+  settings.value = { ...settings.value, ...patch };
+  settingsDirty = true;
+  if (settingsSaveState.value !== 'saving') settingsSaveState.value = 'saving';
+  if (options.immediate === false) {
+    if (settingsTimer !== undefined) window.clearTimeout(settingsTimer);
+    settingsTimer = window.setTimeout(() => {
+      void flushSettings();
+    }, 350);
+    return Promise.resolve(true);
+  }
+  return flushSettings();
+}
+
+// ---------------------------------------------------------------------------
+// Persistencia de almacenamiento
+// ---------------------------------------------------------------------------
+
+export async function refreshStorageInfo(): Promise<void> {
+  const [persisted, estimate] = await Promise.all([checkPersistedStorage(), getStorageEstimate()]);
+  storagePersisted.value = persisted;
+  storageInfo.value = estimate;
+}
+
+export async function enablePersistentStorage(): Promise<void> {
+  const persisted = await requestPersistedStorage();
+  storagePersisted.value = persisted;
+  if (persisted) toast('Almacenamiento protegido contra limpieza automática.', 'success', 3200);
+  else toast('El navegador no concedió almacenamiento persistente. Exporta respaldos con frecuencia.', 'info', 4200);
+}
+
+export function completeWelcome(technicianName = ''): void {
   welcomeVisible.value = false;
-  if (!settings.value.welcomed) void updateSettings({ welcomed: true });
+  const name = technicianName.trim();
+  void updateSettings(name ? { welcomed: true, technician: name } : { welcomed: true });
+  void enablePersistentStorage();
+  void refreshStorageInfo();
 }
 
 export function replayWelcome(): void {
-  settingsVisible.value = false;
+  dropActiveOverlay();
   welcomeVisible.value = true;
 }
 
@@ -475,30 +866,102 @@ export function replayWelcome(): void {
 // Respaldo / importación / migración
 // ---------------------------------------------------------------------------
 
-export async function importBackupData(data: ParsedBackup): Promise<void> {
+export function backupFilename(now = new Date()): string {
+  return `voltio-respaldo-${localDateKey(now)}.json`;
+}
+
+function writeBackupFile(filename: string, markAsBackup: boolean, silent = false): boolean {
   try {
-    await dbReplaceTickets(data.tickets);
+    const json = buildBackup(settings.value, tickets.value);
+    downloadText(filename, json, 'application/json');
+    if (markAsBackup) {
+      const meta: BackupMeta = {
+        lastBackupAt: new Date().toISOString(),
+        lastBackupFingerprint: ticketsFingerprint(tickets.value),
+      };
+      backupMeta.value = meta;
+      void dbPutBackupMeta(meta).catch((err) => {
+        console.error('Voltio: no se pudo guardar la fecha de respaldo', err);
+      });
+    }
+    if (!silent) toast('Respaldo exportado.', 'success');
+    return true;
+  } catch (err) {
+    console.error('Voltio: error exportando respaldo', err);
+    if (!silent) toast('No se pudo generar el respaldo.', 'error');
+    return false;
+  }
+}
+
+export function exportBackup(): void {
+  writeBackupFile(backupFilename(), true);
+}
+
+/**
+ * Descarga una copia de los datos actuales antes de una importación destructiva.
+ * No actualiza la fecha del último respaldo porque es una red de seguridad, no el respaldo habitual.
+ */
+export function exportPreImportBackup(): boolean {
+  const now = new Date();
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((part) => String(part).padStart(2, '0'))
+    .join('');
+  return writeBackupFile(`voltio-antes-de-importar-${localDateKey(now)}-${time}.json`, false, true);
+}
+
+export async function importBackupText(text: string): Promise<boolean> {
+  const parsed = parseBackup(text);
+  if (!parsed) {
+    toast('El archivo no es un respaldo válido o compatible de Voltio.', 'error', 3800);
+    return false;
+  }
+  await importBackupData(parsed);
+  return storageError.value === null;
+}
+
+export async function importBackupData(data: ParsedBackup): Promise<boolean> {
+  try {
+    // Evita que un guardado de ajustes en curso pise los ajustes importados.
+    if (settingsTimer !== undefined) {
+      window.clearTimeout(settingsTimer);
+      settingsTimer = undefined;
+    }
+    if (settingsSaving) await settingsSaving.catch(() => false);
+    settingsDirty = false;
+
     const nextSettings: Settings = { ...data.settings, welcomed: true };
-    await dbPutSettings(nextSettings);
+    const importedMeta: BackupMeta = {
+      lastBackupAt: new Date().toISOString(),
+      lastBackupFingerprint: ticketsFingerprint(data.tickets),
+    };
+    // Una única transacción: tickets + ajustes + metadatos o nada.
+    await dbImportBackup(data.tickets, nextSettings, importedMeta);
+    settingsSaveState.value = 'idle';
     tickets.value = sortTickets(data.tickets);
     settings.value = nextSettings;
+    backupMeta.value = importedMeta;
+    dropActiveOverlay();
     resetForm();
     detailTicketId.value = null;
+    lastGenerated.value = null;
+    notifySync('all');
     toast(
       `Respaldo importado: ${data.tickets.length} ticket${data.tickets.length === 1 ? '' : 's'}.`,
       'success',
       3200,
     );
+    return true;
   } catch (err) {
     console.error('Voltio: error importando respaldo', err);
-    toast('No se pudo importar el respaldo.', 'error', 3600);
+    toast('No se pudo importar el respaldo. Tus datos anteriores no se modificaron.', 'error', 4400);
+    return false;
   }
 }
 
 export async function migrateLegacyData(): Promise<void> {
   try {
-    const records = buildLegacyRecords().filter((r) => !tickets.value.some((t) => t.id === r.id));
     const existingIds = new Set(tickets.value.map((t) => t.id));
+    const records = buildLegacyRecords().filter((r) => !existingIds.has(r.id));
     if (!records.length) {
       legacyInfo.value = readLegacyInfo(existingIds);
       toast('No hay datos nuevos por migrar.', 'info');
@@ -507,6 +970,7 @@ export async function migrateLegacyData(): Promise<void> {
     await dbAddTickets(records);
     tickets.value = sortTickets([...tickets.value, ...records]);
     legacyInfo.value = readLegacyInfo(new Set(tickets.value.map((t) => t.id)));
+    notifySync('tickets');
     toast(
       `Se migraron ${records.length} ticket${records.length === 1 ? '' : 's'} de la app anterior.`,
       'success',
@@ -516,6 +980,43 @@ export async function migrateLegacyData(): Promise<void> {
     console.error('Voltio: error migrando datos', err);
     toast('No se pudieron migrar los datos anteriores.', 'error', 3600);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Sincronización entre pestañas
+// ---------------------------------------------------------------------------
+
+type SyncKind = 'tickets' | 'settings' | 'all';
+let syncChannel: BroadcastChannel | null = null;
+let syncStarted = false;
+
+function notifySync(kind: SyncKind): void {
+  try {
+    syncChannel?.postMessage({ app: 'voltio', kind });
+  } catch {
+    /* sin BroadcastChannel */
+  }
+}
+
+function startSync(): void {
+  if (syncStarted || typeof BroadcastChannel === 'undefined') return;
+  syncStarted = true;
+  syncChannel = new BroadcastChannel('voltio-sync');
+  syncChannel.onmessage = async (event: MessageEvent) => {
+    const data = event.data as { app?: string; kind?: SyncKind } | null;
+    if (!data || data.app !== 'voltio' || !data.kind || !hydrated) return;
+    try {
+      if (data.kind === 'tickets' || data.kind === 'all') {
+        tickets.value = sortTickets(await dbGetTickets());
+      }
+      if (data.kind === 'settings' || data.kind === 'all') {
+        const stored = await dbGetSettings();
+        if (stored) settings.value = sanitizeSettings(stored, true);
+      }
+    } catch (err) {
+      console.error('Voltio: no se pudo sincronizar con otra pestaña', err);
+    }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -570,27 +1071,56 @@ export async function promptInstall(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 let initialized = false;
+let initializing = false;
+
+function consumeSharedText(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const parts = [params.get('text'), params.get('url')].filter(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    if (!parts.length) return '';
+    const url = new URL(window.location.href);
+    url.searchParams.delete('text');
+    url.searchParams.delete('url');
+    url.searchParams.delete('title');
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    return parts.join('\n').trim();
+  } catch {
+    return '';
+  }
+}
 
 export async function initApp(): Promise<void> {
-  if (initialized) return;
-  initialized = true;
+  if (initialized || initializing) return;
+  initializing = true;
+  storageError.value = null;
 
   try {
-    const stored = await dbGetSettings();
+    const [stored, loadedTickets, meta, persisted] = await Promise.all([
+      dbGetSettings(),
+      dbGetTickets(),
+      dbGetBackupMeta(),
+      checkPersistedStorage(),
+    ]);
+
     settings.value = stored
       ? sanitizeSettings(stored, true)
       : sanitizeSettings(undefined, false);
-    tickets.value = sortTickets(await dbGetTickets());
+    tickets.value = sortTickets(loadedTickets);
+    backupMeta.value = meta;
+    storagePersisted.value = persisted;
+    settingsSaveState.value = 'idle';
   } catch (err) {
     console.error('Voltio: no se pudo abrir IndexedDB', err);
-    toast(
-      'No se pudo abrir el almacenamiento local. Los datos podrían no guardarse.',
-      'error',
-      5000,
-    );
+    storageError.value =
+      'No pudimos abrir el almacenamiento local del dispositivo. Tus datos guardados no se modificaron.';
+    initializing = false;
+    return;
   }
 
   legacyInfo.value = readLegacyInfo(new Set(tickets.value.map((t) => t.id)));
+  tab.value = tabFromHash();
 
   const draft = readDraft();
   if (draft) {
@@ -606,7 +1136,36 @@ export async function initApp(): Promise<void> {
     resetForm();
   }
 
+  const shared = consumeSharedText();
+  if (shared) {
+    rawText.value = rawText.value.trim() ? `${rawText.value.trimEnd()}\n${shared}` : shared;
+    tab.value = 'inicio';
+  }
+  replaceTabHistory(tab.value);
+
   welcomeVisible.value = !settings.value.welcomed;
   ready.value = true;
   hydrated = true;
+  initialized = true;
+  initializing = false;
+  startSync();
+  void refreshStorageInfo();
+
+  if (shared && !welcomeVisible.value) handleExtractData();
+}
+
+export function retryInit(): void {
+  initialized = false;
+  initializing = false;
+  void initApp();
+}
+
+/** Vuelca borrador y ajustes pendientes antes de una recarga (p. ej. actualizar la PWA). */
+export async function flushBeforeReload(): Promise<void> {
+  if (draftTimer !== undefined) {
+    window.clearTimeout(draftTimer);
+    draftTimer = undefined;
+  }
+  if (hydrated) saveDraftNow();
+  await flushSettings().catch(() => false);
 }

@@ -17,13 +17,12 @@ export function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <div class="segmented" role="tablist" aria-label={label}>
+    <div class="segmented" role="group" aria-label={label}>
       {options.map((option) => (
         <button
           key={option.value}
           type="button"
-          role="tab"
-          aria-selected={value === option.value}
+          aria-pressed={value === option.value}
           class={`seg-btn ${value === option.value ? 'is-active' : ''}`}
           onClick={() => onChange(option.value)}
         >

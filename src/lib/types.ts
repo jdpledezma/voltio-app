@@ -49,6 +49,17 @@ export interface Settings {
   catalog: Material[];
 }
 
+/** Estado persistido sobre el último respaldo manual. */
+export interface BackupMeta {
+  lastBackupAt: string | null;
+  lastBackupFingerprint: string | null;
+}
+
+export const EMPTY_BACKUP_META: BackupMeta = {
+  lastBackupAt: null,
+  lastBackupFingerprint: null,
+};
+
 export const FIELD_KEYS: (keyof TicketFields)[] = [
   'ticket',
   'cliente',

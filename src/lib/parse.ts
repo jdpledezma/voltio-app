@@ -1,6 +1,11 @@
 import { FIELD_KEYS, emptyFields, type TicketFields } from './types';
 import { cleanLine, normalizeText } from './text';
 
+/** Quita marcas de formato de WhatsApp (*negrita*, ~tachado~) sin tocar guiones bajos de códigos. */
+function stripFormattingMarkers(value: string): string {
+  return value.replace(/[*~]/g, '');
+}
+
 function parseIptv(value: string): 'si' | 'no' | '' {
   const t = normalizeText(value);
   if (!t) return '';
@@ -52,7 +57,8 @@ interface ParseAccumulator extends Partial<Record<keyof TicketFields, string>> {
 export function parseTicketText(input: string): Partial<TicketFields> {
   if (!input || typeof input !== 'string') return {};
 
-  const lines = input.split(/\r?\n/).map(cleanLine);
+  const source = stripFormattingMarkers(input);
+  const lines = source.split(/\r?\n/).map(cleanLine);
   const nonEmpty = lines.filter(Boolean);
   const out: ParseAccumulator = {};
 
@@ -97,7 +103,10 @@ export function parseTicketText(input: string): Partial<TicketFields> {
   if (!out.cliente) {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
-      if (/^Cliente\s+\S/i.test(l) && !/^Cliente\s*[:=]/i.test(l)) {
+      const isClientHeader =
+        /^(?:Nombre\s+(?:del\s+)?)?Cliente\s*$/i.test(l) ||
+        (/^Cliente\s+\S/i.test(l) && !/^Cliente\s*[:=]/i.test(l));
+      if (isClientHeader) {
         for (let j = i + 1; j < lines.length; j++) {
           if (lines[j]) {
             out.cliente = lines[j];
@@ -119,24 +128,24 @@ export function parseTicketText(input: string): Partial<TicketFields> {
         if (next && !/[:=]/.test(next) && !/^(GT|CO)/i.test(next)) out.cliente = next;
       }
     } else {
-      const m = input.match(/\b(GT\s*\d{3,})\b/i);
+      const m = source.match(/\b(GT\s*\d{3,})\b/i);
       if (m) out.ticket = m[1];
     }
   }
 
   // 6) Contrato en cualquier parte del texto
   if (!out.contrato || !/CO/i.test(out.contrato)) {
-    const m = input.match(/\b(CO[-\s]?\d{2,})\b/i);
+    const m = source.match(/\b(CO[-\s]?\d{2,})\b/i);
     if (m) out.contrato = m[1];
   }
 
   // 7) NAP / puerto
   if (!out.nap) {
-    const m = input.match(/\bTSFA_NAP_\S+/i);
+    const m = source.match(/\bTSFA_NAP_\S+/i);
     if (m) out.nap = m[0];
   }
   if (!out.nap) {
-    const m = input.match(/\bNAP\s*[:#]?\s*(\d+)\b/i);
+    const m = source.match(/\bNAP\s*[:#]?\s*(\d+)\b/i);
     if (m) out.nap = m[1];
   }
   if (!out.puerto) {
@@ -145,7 +154,7 @@ export function parseTicketText(input: string): Partial<TicketFields> {
       /\(Port\s*(\d+)\)/i,
       /\bPort\s*\(?\s*(\d+)/i,
     ]) {
-      const m = input.match(re);
+      const m = source.match(re);
       if (m) {
         out.puerto = m[1];
         break;
@@ -156,28 +165,28 @@ export function parseTicketText(input: string): Partial<TicketFields> {
   // 8) Marquilla / serial drop sin etiqueta completa
   if (!out.marquilla) {
     const m =
-      input.match(/\b(?:Marquilla|Serial\s*Drop)[^:\n]*:\s*(\S+)/i) ??
-      input.match(/\b(?:Marquilla|MARQUILLA|marquilla)\s*[:=]?\s*(\S+)/i);
+      source.match(/\b(?:Marquilla|Serial\s*Drop)[^:\n]*:\s*(\S+)/i) ??
+      source.match(/\b(?:Marquilla|MARQUILLA|marquilla)\s*[:=]?\s*(\S+)/i);
     if (m) out.marquilla = m[1];
   }
 
   // 9) Retorno / potencia RX
   if (!out.retorno) {
     const m =
-      input.match(
+      source.match(
         /ONU\/OLT Rx signal[^]*?([-\d]+\.[\d]+\s*dBm\s*\/\s*[-\d]+\.[\d]+\s*dBm)/i,
       ) ??
-      input.match(/Rx\s*(?:signal|power|potencia)?[^:\n]*:\s*([^\n]+)/i) ??
-      input.match(/([-\d]+\.[\d]+\s*dBm(?:\s*\/\s*[-\d]+\.[\d]+\s*dBm)?)/i);
+      source.match(/Rx\s*(?:signal|power|potencia)?[^:\n]*:\s*([^\n]+)/i) ??
+      source.match(/([-\d]+\.[\d]+\s*dBm(?:\s*\/\s*[-\d]+\.[\d]+\s*dBm)?)/i);
     if (m) out.retorno = m[1].trim();
   }
 
   // 10) Coordenadas (texto o enlaces de mapas)
   if (!out.coordenadas) {
     const m =
-      input.match(/(-?\d{1,3}\.\d{4,})\s*[,;]\s*(-?\d{1,3}\.\d{4,})/) ??
-      input.match(/[?&](?:q|query|ll|center)=(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/i) ??
-      input.match(/@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/);
+      source.match(/(-?\d{1,3}\.\d{4,})\s*[,;]\s*(-?\d{1,3}\.\d{4,})/) ??
+      source.match(/[?&](?:q|query|ll|center)=(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/i) ??
+      source.match(/@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/);
     if (m) out.coordenadas = `${m[1]},${m[2]}`;
   }
 

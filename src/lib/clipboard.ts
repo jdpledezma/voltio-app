@@ -12,10 +12,8 @@ export async function copyText(text: string): Promise<boolean> {
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-1000px';
-    ta.style.left = '-1000px';
-    ta.style.opacity = '0';
+    ta.className = 'clipboard-probe';
+    ta.setAttribute('aria-hidden', 'true');
     document.body.appendChild(ta);
     ta.select();
     ta.setSelectionRange(0, text.length);
