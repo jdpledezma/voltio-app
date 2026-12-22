@@ -45,6 +45,7 @@ export interface TicketRecord extends TicketFields {
 export interface Settings {
   welcomed: boolean;
   technician: string;
+  technician2: string;
   faultTypes: string[];
   catalog: Material[];
 }

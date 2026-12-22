@@ -27,7 +27,6 @@ import { downloadText } from '../lib/download';
 import { buildLegacyRecords, readLegacyInfo } from '../lib/legacy';
 import { parseTicketText } from '../lib/parse';
 import { buildReport } from '../lib/report';
-import { shareOrCopyText } from '../lib/share';
 import {
   EMPTY_BACKUP_META,
   FIELD_KEYS,
@@ -391,7 +390,10 @@ export function setField<K extends keyof TicketFields>(key: K, value: TicketFiel
 }
 
 export function resetForm(): void {
-  form.value = { ...emptyFields(), tecnicos: settings.value.technician || '' };
+  form.value = {
+    ...emptyFields(),
+    tecnicos: [settings.value.technician, settings.value.technician2].filter(Boolean).join(', '),
+  };
   rawText.value = '';
   selectedMaterials.value = {};
   editingId.value = null;
@@ -639,18 +641,6 @@ export async function generateTicket(): Promise<boolean> {
   return true;
 }
 
-export async function shareGeneratedReport(): Promise<void> {
-  const info = lastGenerated.value;
-  if (!info) return;
-  const result = await shareOrCopyText('Reporte Voltio', info.report);
-  if (result === 'copied') {
-    lastGenerated.value = { ...info, copied: true };
-    toast('El sistema no tiene compartir; reporte copiado.', 'success', 3200);
-  } else if (result === 'failed') {
-    toast('No se pudo compartir ni copiar el reporte.', 'error');
-  }
-}
-
 export async function copyGeneratedReport(): Promise<void> {
   const info = lastGenerated.value;
   if (!info) return;
@@ -756,14 +746,6 @@ export async function copyTicketReport(record: TicketRecord): Promise<void> {
   toast(ok ? 'Reporte copiado al portapapeles.' : 'No se pudo copiar el reporte.', ok ? 'success' : 'error');
 }
 
-export async function shareTicketReport(record: TicketRecord): Promise<void> {
-  const report = buildReport(record, record.materials);
-  const result = await shareOrCopyText('Reporte Voltio', report);
-  if (result === 'copied') toast('El sistema no tiene compartir; reporte copiado.', 'success', 3200);
-  else if (result === 'failed') toast('No se pudo compartir ni copiar el reporte.', 'error');
-  else if (result === 'shared') toast('Reporte compartido.', 'success');
-}
-
 // ---------------------------------------------------------------------------
 // Ajustes (cola de escritura con debounce y estado visible)
 // ---------------------------------------------------------------------------
@@ -849,10 +831,18 @@ export async function enablePersistentStorage(): Promise<void> {
   else toast('El navegador no concedió almacenamiento persistente. Exporta respaldos con frecuencia.', 'info', 4200);
 }
 
-export function completeWelcome(technicianName = ''): void {
+export function completeWelcome(technicians: string[] = []): void {
   welcomeVisible.value = false;
-  const name = technicianName.trim();
-  void updateSettings(name ? { welcomed: true, technician: name } : { welcomed: true });
+  const [first, second] = technicians.map((name) => name.trim());
+  const patch: Partial<Settings> = { welcomed: true };
+  if (first) patch.technician = first;
+  if (second) patch.technician2 = second;
+  const crew = [first, second].filter(Boolean).join(', ');
+  // Solo rellena si no hay un borrador en curso.
+  if (crew && !form.value.tecnicos.trim()) {
+    form.value = { ...form.value, tecnicos: crew };
+  }
+  void updateSettings(patch);
   void enablePersistentStorage();
   void refreshStorageInfo();
 }

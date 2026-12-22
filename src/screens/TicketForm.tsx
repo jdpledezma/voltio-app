@@ -16,7 +16,6 @@ import {
   resetForm,
   setField,
   settings,
-  shareGeneratedReport,
   startNewTicket,
   tipoFallaOther,
   type GeneratedInfo,
@@ -30,7 +29,6 @@ import {
   IconDocPlus,
   IconExtract,
   IconPaste,
-  IconShare,
 } from '../components/Icons';
 
 function TicketSuccess({ info }: { info: GeneratedInfo }) {
@@ -58,16 +56,6 @@ function TicketSuccess({ info }: { info: GeneratedInfo }) {
       </div>
 
       <div class="success-actions">
-        <button
-          type="button"
-          class="btn btn-action btn-block btn-lg"
-          onClick={() => {
-            void shareGeneratedReport();
-          }}
-        >
-          <IconShare size={19} />
-          Compartir reporte
-        </button>
         <div class="detail-actions-row">
           <button
             type="button"

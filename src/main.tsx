@@ -1,7 +1,7 @@
 import { render } from 'preact';
 import { App } from './App';
 import { needRefresh, offlineReady, setUpdateHandler } from './state/pwa';
-import { flushSettings, initApp, toast } from './state/store';
+import { flushSettings, initApp, toast, welcomeVisible } from './state/store';
 import './styles/global.css';
 
 // El registro del service worker se hace en tiempo ocioso: no bloquea el
@@ -17,7 +17,10 @@ function registerPwa(): void {
       },
       onOfflineReady() {
         offlineReady.value = true;
-        toast('Voltio está listo para funcionar sin conexión.', 'success', 3400);
+        // Durante la bienvenida el aviso taparía el diseño de inicio.
+        if (!welcomeVisible.value) {
+          toast('Voltio está listo para funcionar sin conexión.', 'success', 3400);
+        }
       },
       onRegisteredSW(_swUrl, registration) {
         if (!registration) return;

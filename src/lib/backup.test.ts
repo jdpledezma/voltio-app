@@ -27,6 +27,7 @@ function makeTicket(overrides: Partial<TicketRecord> = {}): TicketRecord {
 const settings: Settings = {
   welcomed: true,
   technician: 'Carlos',
+  technician2: '',
   faultTypes: ['SIN INTERNET', 'LENTITUD'],
   catalog: [{ code: 'A', name: 'Conector', unit: 'u' }],
 };
@@ -101,6 +102,7 @@ describe('backup', () => {
       {
         welcomed: 'sí',
         technician: '  Ana  ',
+        technician2: '  Luis  ',
         faultTypes: ['SIN INTERNET', 'sin internet', '  ', 'LENTITUD'],
         catalog: [
           { code: 'a', name: 'Uno', unit: 'u' },
@@ -112,6 +114,7 @@ describe('backup', () => {
     );
     expect(clean.welcomed).toBe(false);
     expect(clean.technician).toBe('Ana');
+    expect(clean.technician2).toBe('Luis');
     expect(clean.faultTypes).toEqual(['SIN INTERNET', 'LENTITUD']);
     expect(clean.catalog).toEqual([{ code: 'a', name: 'Uno', unit: 'u' }]);
 

@@ -81,7 +81,7 @@ export default defineConfig(({ mode }) => {
           },
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+          globPatterns: ['**/*.{js,css,html,svg,png,ico,webp,woff2}'],
           cleanupOutdatedCaches: true,
           navigateFallback: `${scope}index.html`,
         },

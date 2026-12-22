@@ -437,7 +437,7 @@ export function SettingsScreen() {
             <h2 class="settings-heading">Técnico</h2>
             <div class="settings-panel">
               <label class="field">
-                <span class="field-label">Nombre</span>
+                <span class="field-label">Técnico 1</span>
                 <input
                   class="input"
                   type="text"
@@ -448,6 +448,24 @@ export function SettingsScreen() {
                   value={s.technician}
                   onInput={(event) => {
                     void updateSettings({ technician: event.currentTarget.value }, { immediate: false });
+                  }}
+                  onBlur={() => {
+                    void flushSettings();
+                  }}
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">Técnico 2 (opcional)</span>
+                <input
+                  class="input"
+                  type="text"
+                  placeholder="Ej: Carlos Martínez"
+                  autocomplete="off"
+                  autocapitalize="words"
+                  maxLength={120}
+                  value={s.technician2}
+                  onInput={(event) => {
+                    void updateSettings({ technician2: event.currentTarget.value }, { immediate: false });
                   }}
                   onBlur={() => {
                     void flushSettings();

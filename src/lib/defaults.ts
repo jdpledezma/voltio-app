@@ -50,6 +50,7 @@ export const DEFAULT_FAULT_TYPES: string[] = [
 export const DEFAULT_SETTINGS: Settings = {
   welcomed: false,
   technician: '',
+  technician2: '',
   faultTypes: DEFAULT_FAULT_TYPES,
   catalog: DEFAULT_CATALOG,
 };

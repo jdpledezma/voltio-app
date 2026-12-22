@@ -90,6 +90,7 @@ export function sanitizeSettings(raw: unknown, defaultWelcomed: boolean): Settin
     return {
       welcomed: defaultWelcomed,
       technician: '',
+      technician2: '',
       faultTypes: [...DEFAULT_FAULT_TYPES],
       catalog: DEFAULT_CATALOG.map((m) => ({ ...m })),
     };
@@ -127,6 +128,7 @@ export function sanitizeSettings(raw: unknown, defaultWelcomed: boolean): Settin
   return {
     welcomed: typeof o.welcomed === 'boolean' ? o.welcomed : defaultWelcomed,
     technician: str(o.technician, LIMITS.technician).trim(),
+    technician2: str(o.technician2, LIMITS.technician).trim(),
     faultTypes: faultTypes.length ? faultTypes : [...DEFAULT_FAULT_TYPES],
     catalog: catalog.length ? catalog : DEFAULT_CATALOG.map((m) => ({ ...m })),
   };

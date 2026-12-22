@@ -8,10 +8,9 @@ import {
   deleteTicket,
   detailTicket,
   dismissOverlay,
-  shareTicketReport,
   startEdit,
 } from '../state/store';
-import { IconBack, IconChevronRight, IconCopy, IconEdit, IconShare, IconTrash } from './Icons';
+import { IconBack, IconChevronRight, IconCopy, IconEdit, IconTrash } from './Icons';
 
 function InfoSection({ title, rows }: { title: string; rows: [string, string][] }) {
   const filled = rows.filter(([, value]) => value && value.trim());
@@ -159,16 +158,6 @@ export function TicketDetail() {
         </details>
 
         <div class="detail-actions">
-          <button
-            type="button"
-            class="btn btn-action btn-block btn-lg"
-            onClick={() => {
-              void shareTicketReport(work);
-            }}
-          >
-            <IconShare size={19} />
-            Compartir reporte
-          </button>
           <div class="detail-actions-row">
             <button
               type="button"
